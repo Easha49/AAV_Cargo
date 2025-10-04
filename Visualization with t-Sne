@@ -1,0 +1,411 @@
+# 1. Directory Setup
+import os
+base_dir = '/content/drive/MyDrive/AAV data/Images/100 mV/1s_segment_raw/train_val_photos'
+labeled_dir = os.path.join(base_dir, 'labeled')
+unlabeled_dir = os.path.join(base_dir, 'unlabeled')
+
+os.listdir(base_dir)
+----------------------------------------------------------------------------------//////----------------------------------------------------------------------------------------------
+# 2.1 Supervised Pipeline
+import tensorflow as tf
+import os
+
+IMG_SIZE = (224, 224)
+BATCH_SIZE = 32
+# Correcting the data directory to point to the base directory containing class folders
+DATA_DIR = '/content/drive/MyDrive/AAV data/Images/100 mV/1s_segment_raw/train_val_photos'
+model_save_path = "/content/aav_supervised_model.keras"
+
+
+# Check if the directory exists
+if not os.path.exists(DATA_DIR):
+    print(f"Error: Data directory not found at {DATA_DIR}")
+else:
+    print(f"Loading data from: {DATA_DIR}")
+    train_ds = tf.keras.utils.image_dataset_from_directory(
+        DATA_DIR, # Load directly from DATA_DIR
+        validation_split=0.2,
+        subset="training",
+        seed=123,
+        image_size=IMG_SIZE,
+        batch_size=BATCH_SIZE
+    )
+
+    val_ds = tf.keras.utils.image_dataset_from_directory(
+        DATA_DIR, # Load directly from DATA_DIR
+        validation_split=0.2,
+        subset="validation",
+        seed=123,
+        image_size=IMG_SIZE,
+        batch_size=BATCH_SIZE
+    )
+
+    class_names = train_ds.class_names
+    num_classes = len(class_names)
+    print("Class Names:", class_names)
+
+    # Prefetch for performance
+    train_ds = train_ds.prefetch(tf.data.AUTOTUNE)
+    val_ds = val_ds.prefetch(tf.data.AUTOTUNE)
+
+
+    base_model = tf.keras.applications.ResNet50(
+        weights='imagenet', include_top=False, input_shape=IMG_SIZE + (3,)
+    )
+    base_model.trainable = False
+
+    inputs = tf.keras.Input(shape=IMG_SIZE + (3,))
+    x = tf.keras.applications.resnet50.preprocess_input(inputs)
+    x = base_model(x, training=False)
+    x = tf.keras.layers.GlobalAveragePooling2D()(x)
+    x = tf.keras.layers.Dense(256, activation='relu')(x)
+    outputs = tf.keras.layers.Dense(num_classes, activation='softmax')(x)
+
+    model = tf.keras.Model(inputs, outputs)
+    model.compile(optimizer='adam',
+                  loss='sparse_categorical_crossentropy',
+                  metrics=['accuracy'])
+
+    model.summary()
+
+    history = model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=15
+    )
+
+    model.save(model_save_path)
+    print(f" Model saved to: {model_save_path}")
+----------------------------------------------------------------------------------//////----------------------------------------------------------------------------------------------
+# 2.2 t-SNE for Supervised
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from tensorflow.keras.models import load_model, Model
+from tensorflow.keras.preprocessing import image
+from sklearn.manifold import TSNE
+import tensorflow as tf
+
+# --------------------------
+# 1. Load trained model
+# --------------------------
+model_path = '/content/aav_supervised_model.keras'  # ✅ change if needed
+model = load_model(model_path, compile=False, safe_mode=False)
+print("✅ Model loaded successfully.")
+model.summary()
+
+# --------------------------
+# 2. Load images from class folders
+# --------------------------
+def load_images_from_classes(base_dir, size=(224,224)):
+    images = []
+    labels = []
+    class_names = sorted(os.listdir(base_dir))
+    for idx, class_name in enumerate(class_names):
+        class_dir = os.path.join(base_dir, class_name)
+        for fname in os.listdir(class_dir):
+            if fname.lower().endswith(('.png','.jpg','.jpeg')):
+                img_path = os.path.join(class_dir, fname)
+                img = image.load_img(img_path, target_size=size)
+                img_arr = image.img_to_array(img)/255.0
+                images.append(img_arr)
+                labels.append(idx)
+    return np.array(images), np.array(labels), class_names
+
+base_dir = '/content/drive/MyDrive/AAV data/Images/100 mV/1s_segment_raw/train_val_photos'
+images, labels, original_class_names = load_images_from_classes(base_dir)
+print(f"📂 Loaded {len(images)} images from {len(original_class_names)} classes")
+
+# ✅ Override folder names with custom display names
+# Make sure this ordering matches the folder order
+class_names = ["AAVdsDNA", "AAVempty", "AAVssDNA"]
+print("📌 Class display names:", class_names)
+
+# --------------------------
+# 3. Extract latent features for t-SNE
+# --------------------------
+# Find GlobalAveragePooling layer for features
+feature_extractor_layer = None
+for layer in reversed(model.layers):
+    if isinstance(layer, tf.keras.layers.GlobalAveragePooling2D):
+        feature_extractor_layer = layer
+        break
+
+if feature_extractor_layer is None:
+    raise ValueError(" Could not find GlobalAveragePooling2D layer for feature extraction.")
+
+feature_extractor = Model(inputs=model.input, outputs=feature_extractor_layer.output)
+features = feature_extractor.predict(images, verbose=1)
+print(" Feature extraction done.")
+
+# --------------------------
+# 4. t-SNE Visualization
+# --------------------------
+tsne = TSNE(n_components=2, random_state=42, perplexity=30, n_iter=1000)
+embeddings_2d = tsne.fit_transform(features)
+print(" t-SNE completed.")
+
+plt.figure(figsize=(8,6))
+colors = ['red', 'green', 'blue']
+for idx, cname in enumerate(class_names):
+    plt.scatter(embeddings_2d[labels==idx,0], embeddings_2d[labels==idx,1],
+                label=cname, alpha=0.7, s=20, c=colors[idx])
+plt.legend()
+plt.title("t-SNE Visualization of AAV Classes (Supervised)")
+plt.xlabel("t-SNE Dimension 1")
+plt.ylabel("t-SNE Dimension 2")
+plt.tight_layout()
+plt.savefig("tsne_supervised.png", dpi=300)
+plt.show()
+# 3. Semi- Supervised Pipeline
+# 3.1 Generating Unlabeled Samples
+import os
+import glob
+import random
+import tensorflow as tf
+from tensorflow.keras.preprocessing.image import save_img, img_to_array, load_img
+
+# --------------------------
+# Paths
+# --------------------------
+labeled_dir = "/content/drive/MyDrive/AAV data/Images/100 mV/1s_segment_raw/train_val_photos"
+unlabeled_dir = "/content/unlabeled_data"
+
+# Create unlabeled folder if it doesn't exist
+os.makedirs(unlabeled_dir, exist_ok=True)
+
+# Detect class names automatically
+class_names = sorted([d for d in os.listdir(labeled_dir) if os.path.isdir(os.path.join(labeled_dir, d))])
+print("Detected classes:", class_names)
+
+# Image size
+IMG_SIZE = (224, 224)
+
+# Augmentation pipeline
+augment = tf.keras.Sequential([
+    tf.keras.layers.RandomFlip("horizontal"),
+    tf.keras.layers.RandomRotation(0.10),
+    tf.keras.layers.RandomZoom(0.2),
+    tf.keras.layers.RandomContrast(0.2),
+    tf.keras.layers.RandomBrightness(0.15)
+])
+
+# --------------------------
+# Generate stratified unlabeled data
+# --------------------------
+total_unlabeled = 0
+for cls in class_names:
+    class_dir = os.path.join(labeled_dir, cls)
+    images = glob.glob(os.path.join(class_dir, '*'))
+    n_to_augment = int(len(images) * 0.8)  # 80% of class images
+    selected_images = random.sample(images, n_to_augment)
+    total_unlabeled += n_to_augment
+
+    print(f"Class '{cls}': {len(images)} images, generating {n_to_augment} augmented images.")
+
+    for i, img_path in enumerate(selected_images):
+        img = load_img(img_path, target_size=IMG_SIZE)
+        x = img_to_array(img)
+        x = tf.expand_dims(x, axis=0)
+        aug_img = augment(x, training=True)
+        aug_img = tf.cast(aug_img[0], tf.uint8)
+        save_path = os.path.join(unlabeled_dir, f"{cls}_unlabeled_{i}.png")
+        save_img(save_path, aug_img)
+        if i < 3:  # print a few sample paths
+            print(f"Saved sample: {save_path}")
+
+print(f" Total augmented unlabeled images generated: {total_unlabeled}")
+
+----------------------------------------------------------------------------------//////----------------------------------------------------------------------------------------------
+# 3.2 Pseudo-Labels Creation
+import numpy as np
+import glob
+import os
+import tensorflow as tf
+from tensorflow.keras.preprocessing.image import img_to_array, load_img
+
+# --------------------------
+# Variables
+# --------------------------
+unlabeled_dir = '/content/unlabeled_data'  # Directory containing the latest unlabeled images
+IMG_SIZE = (224, 224)  # Model input size
+pseudo_data_file = '/content/pseudo_data.npy'
+pseudo_labels_file = '/content/pseudo_labels.npy'
+threshold = 0.9  # Confidence threshold for pseudo-labeling
+
+# --------------------------
+# Check for unlabeled images
+# --------------------------
+if not os.path.exists(unlabeled_dir):
+    raise FileNotFoundError(f"Unlabeled directory not found at {unlabeled_dir}. Please generate it first.")
+
+unlabeled_images = glob.glob(os.path.join(unlabeled_dir, '*'))
+print(f"Found {len(unlabeled_images)} unlabeled images.")
+
+if len(unlabeled_images) == 0:
+    raise ValueError("No images found in the unlabeled directory.")
+
+# --------------------------
+# Ensure model is loaded
+# --------------------------
+if 'model' not in locals():
+    raise ValueError("Model is not defined. Please load or train your model before pseudo-labeling.")
+
+# --------------------------
+# Generate pseudo-labels
+# --------------------------
+pseudo_data = []
+pseudo_labels = []
+
+for img_path in unlabeled_images:
+    try:
+        img = load_img(img_path, target_size=IMG_SIZE, color_mode='rgb')
+        x = img_to_array(img)
+        x_exp = np.expand_dims(x, axis=0)
+        x_exp = tf.keras.applications.resnet50.preprocess_input(x_exp)
+
+        preds = model.predict(x_exp, verbose=0)
+        label = np.argmax(preds)
+        confidence = np.max(preds)
+
+        if confidence > threshold:
+            pseudo_data.append(x)
+            pseudo_labels.append(label)
+    except Exception as e:
+        print(f"Could not process image {img_path}: {e}")
+
+# Convert to numpy arrays
+pseudo_data = np.array(pseudo_data)
+pseudo_labels = np.array(pseudo_labels)
+print(f"Generated {len(pseudo_data)} pseudo-labels with threshold={threshold}.")
+
+# --------------------------
+# Save updated pseudo-labeled data
+# --------------------------
+np.save(pseudo_data_file, pseudo_data)
+np.save(pseudo_labels_file, pseudo_labels)
+print(f"Saved updated pseudo_data to {pseudo_data_file}")
+print(f"Saved updated pseudo_labels to {pseudo_labels_file}")
+
+----------------------------------------------------------------------------------//////-----------------------------------------------------------------------------------------------
+# 3.3 Fine Tuning with Semi- Supervised
+import os
+import tensorflow as tf
+
+# Make sure pseudo_data and pseudo_labels are already generated
+print(f"📝 Pseudo-labeled samples: {len(pseudo_data)}")
+
+# Create tf.data.Dataset from pseudo-labeled data
+pseudo_ds = tf.data.Dataset.from_tensor_slices((pseudo_data, pseudo_labels))
+pseudo_ds = pseudo_ds.batch(BATCH_SIZE).prefetch(tf.data.AUTOTUNE)
+
+#  Define save path for semi-supervised model
+semi_model_save_path = "/content/aav_semi_supervised_model.keras"
+
+# Unfreeze base model for fine-tuning on pseudo-labels
+if hasattr(model, "layers") and hasattr(model.layers[0], "trainable"):
+    # Assuming the first layer after input and preprocessing is the base model
+    # We need to find the actual base model layer within the functional model
+    base_model = None
+    for layer in model.layers:
+        if isinstance(layer, tf.keras.Model) and layer.name == 'resnet50': # Assuming the base model layer is named 'resnet50'
+            base_model = layer
+            break
+    if base_model:
+        base_model.trainable = True
+        print("Base model unfrozen for fine-tuning.")
+    else:
+        print("Could not find the base model layer to unfreeze.")
+
+# Compile with a lower LR for fine-tuning
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(1e-5),
+    loss='sparse_categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+# Fine-tune on pseudo-labeled dataset
+print("Fine-tuning on pseudo-labeled data...")
+history_pseudo = model.fit(
+    pseudo_ds,
+    epochs=10,
+    verbose=1
+)
+
+# Save the semi-supervised model
+model.save(semi_model_save_path)
+print(f" Semi-supervised model saved to: {semi_model_save_path}")
+
+# 3.3 t-SNE for semi-supervised
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from tensorflow.keras.models import load_model, Model
+import tensorflow as tf
+from sklearn.manifold import TSNE
+
+# --------------------------
+# 1. Load your trained model
+# --------------------------
+model_path = '/content/aav_semi_supervised_model.keras'  # your trained model
+model = load_model(model_path, compile=False, safe_mode=False)
+model.summary()
+
+# --------------------------
+# 2. Load pseudo-labeled data
+# --------------------------
+pseudo_data_file = '/content/pseudo_data.npy'
+pseudo_labels_file = '/content/pseudo_labels.npy'
+
+pseudo_data = np.load(pseudo_data_file)
+pseudo_labels = np.load(pseudo_labels_file)
+
+print(f"Loaded {len(pseudo_data)} pseudo-labeled images")
+
+# Normalize if not already normalized
+pseudo_data = pseudo_data / 255.0
+
+# --------------------------
+# 3. Detect class names from unlabeled_data/ subfolders
+# --------------------------
+unlabeled_dir = '/content/unlabeled_data'
+class_names= ["AAVdsDNA", "AAVempty","AAVssDNA"]
+#class_names = sorted([d for d in os.listdir(unlabeled_dir) if os.path.isdir(os.path.join(unlabeled_dir, d))])
+#print("Detected class names:", class_names)
+
+# --------------------------
+# 4. Feature extraction (for t-SNE)
+# --------------------------
+feature_extractor_layer = None
+for layer in reversed(model.layers):
+    if isinstance(layer, tf.keras.layers.GlobalAveragePooling2D):
+        feature_extractor_layer = layer
+        break
+
+if feature_extractor_layer is None:
+    raise ValueError("Could not find a suitable layer for feature extraction.")
+
+feature_extractor = Model(inputs=model.input, outputs=feature_extractor_layer.output)
+features = feature_extractor.predict(pseudo_data)
+
+# --------------------------
+# 5. t-SNE visualization
+# --------------------------
+tsne = TSNE(n_components=2, random_state=42)
+embeddings_2d = tsne.fit_transform(features)
+
+# Fix colors for reproducibility (blue, orange, green, …)
+colors = ["blue", "orange", "green", "red", "purple"]
+
+plt.figure(figsize=(8,6))
+for idx, class_name in enumerate(class_names):
+    plt.scatter(embeddings_2d[pseudo_labels == idx, 0],
+                embeddings_2d[pseudo_labels == idx, 1],
+                label=class_name,
+                color=colors[idx % len(colors)],
+                alpha=0.7)
+
+plt.legend()
+plt.title("t-SNE Visualization: Semi-Supervised Pseudo Labels")
+plt.show()
+
